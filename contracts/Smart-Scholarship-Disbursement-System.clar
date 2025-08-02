@@ -4,6 +4,9 @@
 (define-constant ERR-INSUFFICIENT-FUNDS (err u103))
 (define-constant ERR-INVALID-GRADE (err u104))
 (define-constant ERR-ALREADY-DISBURSED (err u105))
+(define-constant ERR-APPLICATION-EXISTS (err u106))
+(define-constant ERR-NO-APPLICATION (err u107))
+(define-constant ERR-APPLICATION-PENDING (err u108))
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var minimum-grade uint u70)
@@ -30,6 +33,19 @@
     }
 )
 
+(define-map application-queue
+    { application-id: uint }
+    {
+        student-id: principal,
+        semester: uint,
+        submitted-at: uint,
+        status: (string-ascii 20),
+        processed-at: uint
+    }
+)
+
+(define-data-var next-application-id uint u1)
+
 (define-read-only (get-student-info (student-id principal))
     (match (map-get? students {student-id: student-id})
         success (ok success)
@@ -45,6 +61,13 @@
             total-disbursed: u0,
             active: false
         }
+    )
+)
+
+(define-read-only (get-application-status (application-id uint))
+    (match (map-get? application-queue {application-id: application-id})
+        application (ok application)
+        (err ERR-NO-APPLICATION)
     )
 )
 
@@ -139,5 +162,99 @@
     (begin
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
         (ok (var-set disbursement-amount new-amount))
+    )
+)
+
+(define-public (submit-scholarship-application (semester uint))
+    (let (
+        (student (unwrap! (map-get? students {student-id: tx-sender}) ERR-NO-STUDENT))
+        (application-id (var-get next-application-id))
+        (current-block-height (+ stacks-block-height u1))
+    )
+        (asserts! (get enrolled student) ERR-NOT-AUTHORIZED)
+        (var-set next-application-id (+ application-id u1))
+        
+        (if (>= (get current-grade student) (var-get minimum-grade))
+            (begin
+                (map-set application-queue
+                    {application-id: application-id}
+                    {
+                        student-id: tx-sender,
+                        semester: semester,
+                        submitted-at: current-block-height,
+                        status: "auto-approved",
+                        processed-at: current-block-height
+                    }
+                )
+                (ok application-id)
+            )
+            (begin
+                (map-set application-queue
+                    {application-id: application-id}
+                    {
+                        student-id: tx-sender,
+                        semester: semester,
+                        submitted-at: current-block-height,
+                        status: "pending",
+                        processed-at: u0
+                    }
+                )
+                (ok application-id)
+            )
+        )
+    )
+)
+
+(define-public (process-pending-application (application-id uint) (approve bool))
+    (let (
+        (application (unwrap! (map-get? application-queue {application-id: application-id}) ERR-NO-APPLICATION))
+        (current-block-height (+ stacks-block-height u1))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (is-eq (get status application) "pending") ERR-APPLICATION-PENDING)
+        
+        (ok (map-set application-queue
+            {application-id: application-id}
+            (merge application {
+                status: (if approve "approved" "rejected"),
+                processed-at: current-block-height
+            })
+        ))
+    )
+)
+
+(define-public (disburse-from-application (application-id uint))
+    (let (
+        (application (unwrap! (map-get? application-queue {application-id: application-id}) ERR-NO-APPLICATION))
+        (student (unwrap! (map-get? students {student-id: (get student-id application)}) ERR-NO-STUDENT))
+        (semester-data (unwrap! (map-get? scholarship-funds {semester: (get semester application)}) ERR-INSUFFICIENT-FUNDS))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (or (is-eq (get status application) "approved") (is-eq (get status application) "auto-approved")) ERR-APPLICATION-PENDING)
+        (asserts! (>= (- (get total-allocated semester-data) (get total-disbursed semester-data)) (var-get disbursement-amount)) ERR-INSUFFICIENT-FUNDS)
+        
+        (map-set scholarship-funds
+            {semester: (get semester application)}
+            (merge semester-data {
+                total-disbursed: (+ (get total-disbursed semester-data) (var-get disbursement-amount))
+            })
+        )
+        
+        (map-set students
+            {student-id: (get student-id application)}
+            (merge student {
+                funds-received: (+ (get funds-received student) (var-get disbursement-amount)),
+                last-disbursement: (get semester application)
+            })
+        )
+        
+        (map-set application-queue
+            {application-id: application-id}
+            (merge application {
+                status: "disbursed"
+            })
+        )
+        
+        (ok true)
     )
 )
